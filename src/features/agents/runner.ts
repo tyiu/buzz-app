@@ -136,6 +136,7 @@ import {
   type ControllerDecision,
   type Decided,
   decide,
+  type RoutedTrigger,
   routedTrigger,
 } from "./controller";
 import {
@@ -3628,6 +3629,10 @@ export class AgentRunners {
       name: agent.name,
       pubkey: agent.pubkey,
       relay: agent.relay,
+      protected: !!agent.protection,
+      // Read again before anything runs outside the host, as protection
+      // can be turned on while a controller decides.
+      protectedNow: () => !!this.host.ready(agent.key)?.protection,
     };
   }
   /** Whether `controller` still decides for the agent under the choice
@@ -3685,14 +3690,21 @@ export class AgentRunners {
       runner.deciding -= 1;
     };
     const lifetime = runner.controller.signal;
+    // Ending the runs it began under (a protection change, or a reload
+    // letting go) stops the controller; its verdict, the host's failure turn
+    // then, still queues while the runner lives on (endRuns keeps its
+    // queues), and only starts once `drain` claims custody again.
     const sameRunner = () =>
-      this.runners.get(runner.key) === runner && !lifetime.aborted;
+      this.runners.get(runner.key) === runner &&
+      !runner.controller.signal.aborted;
     const live = () => sameRunner() && !this.cancelled.has(job);
     runner.classifyingJobs.set(job, { live, release, holder: "controller" });
-    const choice = this.host.choice?.(agent);
-    const decision = decide(
+    const decision = this.decision(
+      runner,
+      agent,
+      trigger,
       controller,
-      { agent: this.controlled(agent), trigger, current: live },
+      live,
       AbortSignal.any([lifetime, wake.signal]),
     );
     const previous = runner.mentionsDecided;
@@ -3701,8 +3713,8 @@ export class AgentRunners {
         await previous;
         const decided = await decision;
         unreserve();
-        if (!live()) return;
-        const verdict = this.verdict(agent, controller, choice, decided);
+        if (!decided || !live()) return;
+        const verdict = this.verdict(agent, controller, decided);
         if (verdict.type === "drop" || verdict.type === "handled") {
           this.logDecision(controller, agent, trigger, verdict);
           return;
@@ -3718,14 +3730,45 @@ export class AgentRunners {
     })();
     return true;
   }
+  /** Asks `controller` about one wake once custody is known. Only the copy
+   * of the app that holds the agent lets its controller act as it, as for a
+   * classifier: undefined when another copy holds it. Uncertain custody, or
+   * a choice made again while custody was asked, goes on as `default`, as
+   * for an agent with no controller, so the wake isn't lost: `drain` asks
+   * for custody again before anything runs. */
+  private async decision(
+    runner: Runner,
+    agent: Agent,
+    trigger: RoutedTrigger,
+    controller: AgentController,
+    live: () => boolean,
+    signal: AbortSignal,
+  ): Promise<{ decided: Decided; choice: object | undefined } | undefined> {
+    const choice = this.host.choice?.(agent);
+    const held = await this.claim(runner);
+    if (held === false || !live()) return undefined;
+    const stale = () => !this.stillControls(agent, controller, choice);
+    if (held === undefined || stale())
+      return { decided: { type: "default" }, choice };
+    // Its tools stop too once the owner chooses again, even the same
+    // controller, as its answer would be ignored.
+    const current = () => live() && !stale();
+    return {
+      decided: await decide(
+        controller,
+        { agent: this.controlled(agent), trigger, current },
+        signal,
+      ),
+      choice,
+    };
+  }
   /** What applies of `decided`: a controller the agent left while it
    * decided has no say, but the host's turn after its tool calls stands, so
    * the agent still hears of them. */
   private verdict(
     agent: Agent,
     controller: AgentController,
-    choice: object | undefined,
-    decided: Decided,
+    { decided, choice }: { decided: Decided; choice: object | undefined },
   ): ControllerDecision {
     if ("fallback" in decided) return decided;
     const { ifStale, ...answer } = decided;
@@ -3760,7 +3803,7 @@ export class AgentRunners {
     const { trigger } = job;
     if (!routedTrigger(trigger) || trigger.type === "mention")
       return this.proceed(runner, agent, job);
-    const interest = trigger.watch.interest_id;
+    const interest = interestOf(trigger) as string;
     const slots = Math.max(1, classifications(trigger));
     if (!this.fits(runner, 0, [interest], slots)) {
       if (trigger.type !== "source")
@@ -3771,6 +3814,11 @@ export class AgentRunners {
     }
     runner.classifying += slots;
     if (trigger.type === "source") this.sourceJobs.set(job, agent.key);
+    // A timer the controller may handle in place of its turn holds its
+    // Interest's lane meanwhile, as the turn would, so nothing else in that
+    // Interest runs beside it.
+    const lane = trigger.type === "timer" ? `interest/${interest}` : undefined;
+    if (lane) runner.busy.add(lane);
     const count = (by: number) => {
       const next = (runner.classifyingIn.get(interest) ?? 0) + by;
       if (next) runner.classifyingIn.set(interest, next);
@@ -3796,20 +3844,26 @@ export class AgentRunners {
       if (!deciding) return;
       deciding = false;
       runner.classifying -= slots;
+      if (lane) {
+        runner.busy.delete(lane);
+        void this.drain(runner);
+      }
     };
     const lifetime = runner.controller.signal;
     const sameRunner = () =>
       this.runners.get(runner.key) === runner &&
-      (trigger.type === "source" || !lifetime.aborted);
+      (trigger.type === "source" || !runner.controller.signal.aborted);
     const live = () =>
       sameRunner() &&
       !this.cancelled.has(job) &&
       this.stillCurrent(runner, job);
     runner.classifyingJobs.set(job, { live, release, holder: "controller" });
-    const choice = this.host.choice?.(agent);
-    const decision = decide(
+    const decision = this.decision(
+      runner,
+      agent,
+      trigger,
       controller,
-      { agent: this.controlled(agent), trigger, current: live },
+      live,
       AbortSignal.any([lifetime, wake.signal]),
     );
     const previous = runner.classified;
@@ -3821,10 +3875,16 @@ export class AgentRunners {
         if (!sameRunner()) return;
         // Given back first, so what it held is free for the job itself.
         unreserve();
-        if (!live()) return;
-        const verdict = this.verdict(agent, controller, choice, decided);
+        if (!decided || !live()) return;
+        const verdict = this.verdict(agent, controller, decided);
         if (verdict.type === "drop" || verdict.type === "handled") {
           this.logDecision(controller, agent, trigger, verdict);
+          // Its occurrence ran, without a turn: a spent timer goes, as after
+          // its final turn.
+          if (trigger.type === "timer")
+            await this.removeSpent(agent, job).catch((error) =>
+              console.warn("Completed subscription was not removed", error),
+            );
           return;
         }
         if (trigger.type === "source") this.sourceJobs.delete(job);
@@ -3835,6 +3895,17 @@ export class AgentRunners {
                 runner,
                 verdict.note ? { ...job, note: verdict.note } : job,
               );
+        // A timer's occurrence is already counted: it would have started at
+        // once with no controller, so it waits in its lane rather than be lost.
+        if (!queued && trigger.type === "timer") {
+          runner.queues.watch.push(
+            verdict.type === "turn" && verdict.note
+              ? { ...job, note: verdict.note }
+              : job,
+          );
+          void this.drain(runner);
+          queued = true;
+        }
         if (!queued)
           console.warn(
             `Agent ${agent.name} could not queue a wake its controller passed`,
@@ -3848,6 +3919,32 @@ export class AgentRunners {
       }
     })();
     return true;
+  }
+  /** Removes a timer whose occurrence this job was once it is spent, as
+   * after its final turn, or after its controller handled or dropped it. */
+  private async removeSpent(agent: Agent, job: Job) {
+    const { trigger } = job;
+    const object = job.matched?.object;
+    if (trigger.type !== "timer" || !object) return;
+    await this.host.change(
+      agent.key,
+      (record) =>
+        record.attention[object.slug] === object &&
+        timerSpent(
+          trigger.timer,
+          timerState(
+            trigger.timer,
+            record.timers?.[object.slug],
+            Math.floor(Date.now() / 1000),
+          ),
+          Math.floor(Date.now() / 1000),
+        )
+          ? setAttention(record, object.slug, null)
+          : record,
+      false,
+      { slug: object.slug, head: job.matched?.revision },
+      { actor: "automatic", reason: "Final timer turn completed" },
+    );
   }
   /** Keeps a live event of a watch catching up until it has, as Janet stages
    * them. Past Janet's bounds the watch stops waiting: what it kept goes on
@@ -4577,6 +4674,22 @@ export class AgentRunners {
         "invalid-operation",
         `wake ${id} is a source wake; disable its watch instead`,
       );
+    // A timer occurrence its controller is deciding, or that waits in its
+    // lane, is already counted: cancelling drops that job.
+    const pendingTimer =
+      listed?.kind === "timer"
+        ? ([...runner.classifyingJobs.keys()].find((job) => job.wake === id) ??
+          runner.queues.watch.find((job) => job.wake === id))
+        : undefined;
+    if (pendingTimer) {
+      this.cancelled.add(pendingTimer);
+      runner.classifyingJobs.get(pendingTimer)?.release();
+      const queued = runner.queues.watch.indexOf(pendingTimer);
+      if (queued >= 0) runner.queues.watch.splice(queued, 1);
+      this.admit(runner);
+      void this.drain(runner);
+      return listed as WakeSummary;
+    }
     if (listed?.kind === "timer") {
       const slug = `watch/${listed.watch}`;
       const timer = agent.attention[slug]?.value;
@@ -4929,7 +5042,14 @@ export class AgentRunners {
         !runner.busy.has(`interest/${interest}`) &&
         !watch.some((job) => interestOf(job.trigger) === interest),
     );
-    return timer && { lane: lane(timer), job: timer };
+    if (!timer) return undefined;
+    // The agent's controller decides it first, as any attention wake: the
+    // occurrence is already counted, so it runs at most once either way. With
+    // no room to decide, it starts as it always has rather than be lost.
+    const controller = this.host.controller?.(agent);
+    if (controller && this.routed(runner, agent, timer, controller))
+      return { lane: lane(timer), job: undefined };
+    return { lane: lane(timer), job: timer };
   }
   /** The membership's gateway route, this turn's context and its harness's
    * upstream base, frozen before the type is asked to run, as `gateway`. A
@@ -5472,26 +5592,7 @@ export class AgentRunners {
           sourceCompleted(this.host.record(agent.key).sourceRuns, object)
         )
           await this.completeSource(agent.key, object, job.matched?.revision);
-        if (trigger.type === "timer")
-          await this.host.change(
-            agent.key,
-            (record) =>
-              record.attention[object.slug] === object &&
-              timerSpent(
-                trigger.timer,
-                timerState(
-                  trigger.timer,
-                  record.timers?.[object.slug],
-                  Math.floor(Date.now() / 1000),
-                ),
-                Math.floor(Date.now() / 1000),
-              )
-                ? setAttention(record, object.slug, null)
-                : record,
-            false,
-            { slug: object.slug, head: job.matched?.revision },
-            { actor: "automatic", reason: "Final timer turn completed" },
-          );
+        if (trigger.type === "timer") await this.removeSpent(agent, job);
       })
       .catch((error) =>
         console.warn("Completed subscription was not removed", error),
