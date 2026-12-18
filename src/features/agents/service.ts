@@ -1461,7 +1461,10 @@ export class AgentsService extends Service implements Agents {
       },
       recentAttention: (key) =>
         attentionWakes(this.storage, key).recentActivity(),
-      routing: (key) => this.routingOf(key),
+      // Only for an agent whose chosen controller runs routing records: the
+      // routing tools are offered to no other.
+      routing: (key) =>
+        this.runsRouting(key) ? this.routingOf(key) : undefined,
       savedAttention: (key) => this.records[key]?.attention ?? EMPTY,
       member: (agent, event) => this.member(agent, event),
       reads: (agent, event) => this.reads(agent, event),
@@ -2920,7 +2923,14 @@ export class AgentsService extends Service implements Agents {
   }
   registerController(controller: PluginController) {
     // What is checked is what is kept, whatever the object does later.
-    const { id: local, title, description, route, failure } = controller;
+    const {
+      id: local,
+      title,
+      description,
+      route,
+      failure,
+      routing,
+    } = controller;
     // Named for the plugin the runtime issued this scope to: a scope can put
     // any owner in `pluginOwner` (provenance.ts).
     const owner = this.ctx.pluginOwner;
@@ -2933,6 +2943,7 @@ export class AgentsService extends Service implements Agents {
       !title.trim() ||
       (description !== undefined && typeof description !== "string") ||
       (failure !== undefined && failure !== "default" && failure !== "turn") ||
+      (routing !== undefined && routing !== true) ||
       typeof route !== "function"
     )
       throw new Error("A controller needs an id, a title and route");
@@ -2949,6 +2960,7 @@ export class AgentsService extends Service implements Agents {
       title: title.trim(),
       ...(description?.trim() ? { description: description.trim() } : {}),
       ...(failure ? { failure } : {}),
+      ...(routing ? { routing } : {}),
       route: ({ acted, current, ...input }) => {
         // Aborted when the owner chooses again, even this same controller,
         // so a decision begun under an earlier choice can't act later.
@@ -3061,6 +3073,18 @@ export class AgentsService extends Service implements Agents {
       .map(({ id, title, description }) =>
         description === undefined ? { id, title } : { id, title, description },
       );
+  /** Whether the agent's chosen controller runs routing records (it
+   * registered with `routing`) and still decides its wakes: the only agent
+   * that has routing tools, and the only one whose routing is read or
+   * changed. */
+  private runsRouting(key: AgentKey) {
+    const id = this.controllerOf(pubkeyOf(key));
+    return (
+      !!id &&
+      !!this.controllerRegistry.get(id)?.routing &&
+      this.controls(key, id)
+    );
+  }
   /** The agent's routing records (NIP-AP "Routing") as its tools and its
    * controller read and write them. They are Attention records of their own
    * schema, so they are read from the set its record mirrors and written by
@@ -3071,6 +3095,12 @@ export class AgentsService extends Service implements Agents {
    * the revision the relay accepted and who signed it. */
   private routingOf(key: AgentKey, confirmed = false): RoutingStore {
     const kept = () => {
+      // The one gate, asked at every read and change, however long a handle or
+      // client has been kept: the tool list only hints at it.
+      if (!this.runsRouting(key))
+        throw new Error(
+          "This agent's controller no longer runs routing, so its routing can't be read or changed",
+        );
       const entry = this.relayAttention.get(key);
       if (
         !entry ||
@@ -3118,6 +3148,7 @@ export class AgentsService extends Service implements Agents {
             await this.change(
               key,
               (saved) => {
+                kept();
                 options.check?.();
                 if (saved?.attentionStorage !== "relay")
                   throw new Error(
@@ -3125,6 +3156,7 @@ export class AgentsService extends Service implements Agents {
                   );
                 const applied = applyRouting(saved, slug, change);
                 write = applied.write;
+                kept();
                 options.check?.();
                 return applied.record;
               },
@@ -3167,6 +3199,14 @@ export class AgentsService extends Service implements Agents {
       // Attention runs for it: choosing the controller is what lets a plugin
       // act as the agent (setController), so it gates this too.
       const chosen = this.controllerOf(pubkeyOf(key));
+      if (
+        chosen?.startsWith(`${plugin}/`) &&
+        this.controls(key, chosen) &&
+        !this.controllerRegistry.get(chosen)?.routing
+      )
+        throw new Error(
+          "Only a controller registered with routing reads an agent's routing",
+        );
       if (
         !chosen?.startsWith(`${plugin}/`) ||
         !this.controls(key, chosen) ||
